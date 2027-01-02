@@ -9,7 +9,7 @@ from dace import nodes
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 
 
 # Reproducer (never remove): a map on the host ran before the kernel that an empty memlet puts first (fuzzing of #2553)

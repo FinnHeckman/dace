@@ -50,7 +50,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 from dace.transformation.passes.offloading.offloading_helpers import control_flow_reads, is_array_stored_on_GPU
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 LENGTH = 8
 CONDITIONS = [0, 1, 2, 3, 10]
 #: Initial value of new integer containers. No program computes it, and a map with this extent has no iteration.

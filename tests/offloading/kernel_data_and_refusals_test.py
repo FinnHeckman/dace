@@ -13,7 +13,7 @@ from dace.sdfg.state import ConditionalBlock
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 GPU = dace.StorageType.GPU_Global
 
 

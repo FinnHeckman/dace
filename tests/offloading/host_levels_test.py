@@ -13,7 +13,7 @@ from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 
 
 def row_sums_with_a_device_reduce() -> dace.SDFG:

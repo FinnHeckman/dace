@@ -15,9 +15,9 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
-NB = dace.symbol("NB")
-NLEV = dace.symbol("NLEV")
-NPROMA = dace.symbol("NPROMA")
+NB = dace.symbol("NB", positive=True)
+NLEV = dace.symbol("NLEV", positive=True)
+NPROMA = dace.symbol("NPROMA", positive=True)
 
 
 def dace_inhibitor(f):

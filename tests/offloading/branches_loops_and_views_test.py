@@ -57,7 +57,7 @@ def nested_sdfg():
 
 
 def kernel_sdfg():
-    TS = dace.symbol("TS")
+    TS = dace.symbol("TS", positive=True)
 
     @dace.program
     def example(

@@ -9,7 +9,7 @@ from dace.libraries.blas.nodes.dot import Dot
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 
 
 def add_dot(state: SDFGState, vector: nodes.AccessNode, result: str) -> nodes.AccessNode:

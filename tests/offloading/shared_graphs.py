@@ -14,7 +14,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegio
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToGPU
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 #: For a smaller ``N``, ``later_arm_writes_then_gap_then_host_read`` takes the host arm and leaves ``T`` unwritten.
 SMALL = 4
 

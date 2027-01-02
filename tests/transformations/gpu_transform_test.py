@@ -62,7 +62,7 @@ def test_write_subset():
 
 def test_write_full():
     """A map overwrites all of ``A``, so the pass only copies ``A`` back."""
-    M, N = dace.symbol("M"), dace.symbol("N")
+    M, N = dace.symbol("M", positive=True), dace.symbol("N", positive=True)
 
     @dace.program
     def write_full(A: dace.int32[M, N]):

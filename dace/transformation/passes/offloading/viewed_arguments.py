@@ -64,13 +64,14 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
     desc = sdfg.arrays[container].clone()
     desc.transient = False
     # The nested SDFG may use the same symbol names for other values, so the outer symbols get new names.
-    used = OrderedSet(str(symbol) for symbol in [*desc.free_symbols, *elements.free_symbols])
     types = state.symbols_defined_at(nested)
     renamed: dict[str, str] = {}
-    for name in used:
-        renamed[name] = inner.find_new_symbol(f"outer_{name}")
-        inner.add_symbol(renamed[name], types[name])
-        nested.symbol_mapping[renamed[name]] = symbolic.symbol(name, types[name])
+    for outer in OrderedSet([*desc.free_symbols, *elements.free_symbols]):
+        name = str(outer)
+        if name not in renamed:
+            renamed[name] = inner.find_new_symbol(f"outer_{name}")
+            inner.add_symbol(renamed[name], types[name])
+            nested.symbol_mapping[renamed[name]] = outer  # the same object keeps its assumptions
     symbolic.safe_replace(renamed, lambda names: replace_properties_dict(desc, names))
     symbolic.safe_replace(renamed, elements.replace)
     argument = inner.add_datadesc(f"viewed_{connector}", desc, find_new_name=True)

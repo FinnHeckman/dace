@@ -13,7 +13,7 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.offloading.offloading_helpers import is_kernel
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 
 
 @dace.program
