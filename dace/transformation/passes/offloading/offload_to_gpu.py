@@ -13,7 +13,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.locations import Locations
 from dace.transformation.passes.offloading.placement import Placement
 from dace.transformation.passes.offloading.prepare_for_offloading import PrepareForOffloading
-from dace.transformation.passes.offloading.single_element import stage_kernel_ranges_on_host
+from dace.transformation.passes.offloading.single_element import copy_kernel_ranges_to_host
 
 
 @properties.make_properties
@@ -48,7 +48,7 @@ class OffloadToGPU(ppl.Pass):
         refuse_unsupported_data(sdfg, on_device)
         refuse_none_tests_beside_reads(sdfg)
         Placement(sdfg, wants).apply()
-        stage_kernel_ranges_on_host(sdfg)
+        copy_kernel_ranges_to_host(sdfg)
         return (
             OrderedSet(
                 f"{level.cfg_id}.{name}"

@@ -11,7 +11,7 @@ from dace.sdfg import SDFG, nodes
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 
-#: Library node expansions that work inside a kernel. Only host code can issue others, such as a cub device reduce.
+#: Library node expansions that work inside a kernel. Host code must launch all others.
 IN_KERNEL_IMPLEMENTATIONS = frozenset({"auto", "pure", "pure-seq", "CUDA (block)", "CUDA (block allreduce)"})
 
 
@@ -34,7 +34,7 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
             found, *inner = MapExpansion.apply_to(sdfg, map_entry=found)
             if named:
                 host_maps.update(entry.guid for entry in inner)
-        (state,) = (state for state in sdfg.states() if found in state.nodes())
+        state = next(state for state in sdfg.states() if found in state.nodes())
         helpers.separate_output_nodes(state, state.exit_node(found))
         MapToForLoop.apply_to(sdfg, map_entry=found)
         inline_nested_sdfgs(sdfg)
@@ -52,13 +52,13 @@ def launching_map(
                 continue
             body = state.scope_subgraph(entry, include_entry=False, include_exit=False)
             if any(
-                helpers.is_callback_tasklet(node, callbacks) or is_device_wide_libnode(node)
+                helpers.is_callback_tasklet(node, callbacks) or is_launched_by_host(node)
                 for node, _ in body.all_nodes_recursive()
             ):
                 return entry
             maps = [
-                (inner, parent.sdfg)
-                for inner, parent in body.all_nodes_recursive()
+                (inner, inner_state.sdfg)
+                for inner, inner_state in body.all_nodes_recursive()
                 if isinstance(inner, nodes.MapEntry) and inner.guid not in host_maps
             ]
             if maps and entry.guid in host_maps:
@@ -67,7 +67,7 @@ def launching_map(
                 entry.schedule not in dtypes.GPU_SCHEDULES
                 and all(inner.schedule not in dtypes.GPU_SCHEDULES for inner, _ in maps)
                 and is_small(entry, sdfg, small_map_size)
-                and any(not is_small(inner, parent, small_map_size) for inner, parent in maps)
+                and any(not is_small(inner, inner_sdfg, small_map_size) for inner, inner_sdfg in maps)
             ):
                 return entry
     return None
@@ -81,8 +81,8 @@ def is_small(entry: nodes.MapEntry, sdfg: SDFG, small_map_size: int) -> bool:
     return bool(symbolic.evaluate(iterations, sdfg.constants) < small_map_size)
 
 
-def is_device_wide_libnode(node: nodes.Node) -> bool:
-    """Checks for a library node with an expansion that only host code can issue."""
+def is_launched_by_host(node: nodes.Node) -> bool:
+    """Checks for a library node that only host code can launch, such as a communication node or a cub device reduce."""
     return isinstance(node, CommNode) or (
         isinstance(node, nodes.LibraryNode)
         and not isinstance(node, (stdnodes.CopyLibraryNode, stdnodes.FillLibraryNode))

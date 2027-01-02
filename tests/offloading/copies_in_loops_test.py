@@ -205,7 +205,7 @@ def test_a_loop_of_kernels_computes_the_same_on_the_gpu(program: dace.frontend.p
         sdfg.name = f"{sdfg.name}_{'gpu' if on_gpu else 'cpu'}"
         if on_gpu:
             sdfg.apply_gpu_transformations()
-        a, b = np.linspace(0, 1, 300), np.linspace(1, 2, 300)
+        a, b = np.linspace(0, 1, 300).copy(), np.linspace(1, 2, 300).copy()
         sdfg(A=a, B=b, steps=3, N=300)
         results.append((a, b))
     np.testing.assert_allclose(results[0], results[1])

@@ -51,14 +51,14 @@ def writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nod
     and each parameter moves at most one index. No step is longer than what one iteration writes.
     A parameter that moves no index needs at least one iteration."""
     scopes = state.scope_dict()
-    steps: dict[str, symbolic.SymbolicType] = {}
+    strides: dict[str, symbolic.SymbolicType] = {}
     iterations: dict[str, symbolic.SymbolicType] = {}
     scope = scopes[write.src]
     while scope is not scopes[target]:
-        steps.update({param: step for param, (_, _, step) in zip(scope.map.params, scope.map.range.ndrange())})
+        strides.update({param: step for param, (_, _, step) in zip(scope.map.params, scope.map.range.ndrange())})
         iterations.update(zip(scope.map.params, scope.map.range.size()))
         scope = scopes[scope]
-    moved: list[str] = []
+    indexing: list[str] = []
     written = write.data.get_dst_subset(write, state)
     if written is None:
         return False
@@ -66,14 +66,14 @@ def writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nod
         if stride != 1:
             return False
         begin = symbolic.pystr_to_symbolic(begin)
-        used = [symbol for symbol in begin.free_symbols if str(symbol) in steps]
+        used = [symbol for symbol in begin.free_symbols if str(symbol) in strides]
         if len(used) > 1:
             return False
         if used:
             slope = sympy.diff(begin, used[0])
-            if slope.has(used[0]) or (abs(slope * steps[str(used[0])]) <= length) != True:
+            if slope.has(used[0]) or (abs(slope * strides[str(used[0])]) <= length) != True:
                 return False
-            moved.append(str(used[0]))
-    if any((count > 0) != True for param, count in iterations.items() if param not in moved):
+            indexing.append(str(used[0]))
+    if any((count > 0) != True for param, count in iterations.items() if param not in indexing):
         return False
-    return len(set(moved)) == len(moved)
+    return len(set(indexing)) == len(indexing)

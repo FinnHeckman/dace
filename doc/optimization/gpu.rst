@@ -34,9 +34,10 @@ What runs on the GPU:
     * Each map and library node outside every other map becomes a kernel. The maps inside a kernel run sequentially,
       except thread-block maps.
     * A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel of its state or
-      of the loop around it. The data then stays on the device.
-    * A map with fewer than 128 iterations around a larger map becomes a loop on the host. The inner map becomes the
-      kernel. A GPU schedule on one of the two maps turns this rule off.
+      of the loop around it. The arrays then need not move to the host between the kernels.
+    * A map with fewer than 128 iterations becomes a loop on the host if it contains a map with at least 128 iterations
+      or a symbolic number. The inner map becomes the kernel. If one of the two maps already has a GPU schedule, the
+      outer map stays the kernel.
     * Callbacks, tasklets with ``side_effects=True`` and communication nodes without an NCCL implementation stay on the
       host. A map around them becomes a loop on the host.
 
@@ -44,13 +45,14 @@ Where the data is:
 
     * You choose the storage of each argument. Kernels use an argument in ``GPU_Global`` storage directly.
     * An argument in host memory gets a copy on the device if a kernel uses it. The copy of ``A`` is called ``gpu_A``.
-    * The pass follows loops and branches. It copies an array only where the program needs it on the other side. It
-      copies an array that nothing writes once, at the start.
+    * The pass follows loops and branches. It copies an array to the host before host code uses it, and back to the
+      device before the next kernel uses it. It copies an array that nothing writes once, at the start.
     * Communication nodes with an NCCL implementation use buffers on the device. With MPI, they need a GPU-aware MPI
       library.
 
-**Work on the host**: ``host_data`` takes names of data. All code that uses this data stays on the host. ``host_maps``
-takes the GUIDs of maps. Such a map stays on the host, and the maps inside it become kernels unless you name them too.
+**Work on the host**: :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations` takes two options. ``host_data`` takes
+names of data. All code that uses this data stays on the host. ``host_maps`` takes the GUIDs of maps. Such a map stays
+on the host, and the maps inside it become kernels unless you name them too.
 
 .. code-block:: python
 

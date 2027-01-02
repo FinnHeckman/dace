@@ -76,11 +76,13 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
         if kept is None or not helpers.kernels_of(state):
             continue
         helpers.separate_output_nodes(state, state.exit_node(kept) if isinstance(kept, nodes.MapEntry) else kept)
-        if isinstance(kept, nodes.MapEntry):
-            kept = nest_state_subgraph(sdfg, state, state.scope_subgraph(kept))
-        if not isolate_nested_sdfg(state, kept, test_if_applicable=True):
+        # The helper splits a state around a nested SDFG, so a map is nested first.
+        isolated = (
+            nest_state_subgraph(sdfg, state, state.scope_subgraph(kept)) if isinstance(kept, nodes.MapEntry) else kept
+        )
+        if not isolate_nested_sdfg(state, isolated, test_if_applicable=True):
             raise NotImplementedError(f"State {state} cannot be split around {kept}, which stays on the host")
-        before, _, after = isolate_nested_sdfg(state, kept)
+        before, _, after = isolate_nested_sdfg(state, isolated)
         pending += [before, after]
     InlineSDFGs().apply_pass(sdfg, {})  # undoes the nesting of the maps
 
@@ -88,44 +90,44 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
 def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
     """Wraps each tasklet that shares data with a kernel of its state in a map with one iteration.
 
-    In a loop, a tasklet also becomes a kernel if it shares an array that the loop writes with a kernel anywhere in the
-    outermost loop. On the host, it would move the whole array in every iteration. This does not apply to states with
-    one of ``host_nodes``.
+    A tasklet in a loop also becomes a kernel if a kernel anywhere in the outermost loop uses one of its arrays and the
+    loop writes that array. As host code, the tasklet would move the whole array to the host and back in every
+    iteration. States with one of ``host_nodes`` take no part in this rule.
 
     :return: True if the function wrapped a tasklet.
     """
     locations = Locations(sdfg)
-    # A kernel cannot return a scalar by value, so tasklets that use such a scalar become kernels too.
-    written = helpers.scalars_written_by_kernels(sdfg)
+    # A scalar that a kernel writes becomes an array on the device. Tasklets beside kernels that use it follow it there.
+    kernel_scalars = helpers.scalars_written_by_kernels(sdfg)
     in_kernels = {
         state: OrderedSet(name for kernel in helpers.kernels_of(state) for name in locations.used_by(state, kernel))
         for state in sdfg.states()
     }
-    on_host = helpers.control_flow_reads(sdfg)
-    outermost: dict[SDFGState, LoopRegion] = {}
+    needed_on_host = helpers.control_flow_reads(sdfg)
+    loop_of: dict[SDFGState, LoopRegion] = {}
     for state in in_kernels:
         if any(node in host_nodes for node in state.nodes()):
-            on_host |= OrderedSet(node.data for node in state.data_nodes())
+            needed_on_host |= OrderedSet(node.data for node in state.data_nodes())
         elif loops := enclosing_loops(state):
-            outermost[state] = loops[-1]
-    changed = {
+            loop_of[state] = loops[-1]
+    written_in_loop = {
         loop: OrderedSet(node.data for state in loop.states() for node in state.data_nodes() if node.has_writes(state))
-        for loop in OrderedSet(outermost.values())
+        for loop in OrderedSet(loop_of.values())
     }
-    shared = {
+    device_in_loop = {
         loop: OrderedSet(name for state in loop.states() for name in in_kernels[state]) & names
-        for loop, names in changed.items()
+        for loop, names in written_in_loop.items()
     }
-    copied = [
-        (loop, names & changed[loop])
-        for state, loop in outermost.items()
+    loop_copies = [
+        (loop, names & written_in_loop[loop])
+        for state, loop in loop_of.items()
         for names in locations.copied_pairs(state)
-        if not names & on_host
+        if not names & needed_on_host
     ]
-    pending = [
+    candidates = [
         (state, node, locations.used_by(state, node) | data_of(state.all_edges(node)))
         for state in in_kernels
-        if any(helpers.kernels_of(other) for other in (outermost[state].states() if state in outermost else [state]))
+        if any(helpers.kernels_of(other) for other in (loop_of[state].states() if state in loop_of else [state]))
         for node in state.scope_children()[None]
         if isinstance(node, nodes.Tasklet)
     ]
@@ -134,21 +136,23 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
     progress = True
     while progress:
         progress = False
-        for loop, names in copied:
-            if names & shared[loop] and names - shared[loop]:
-                shared[loop] |= names
+        for loop, names in loop_copies:
+            if names & device_in_loop[loop] and names - device_in_loop[loop]:
+                device_in_loop[loop] |= names
                 progress = True
-        for item in list(pending):
+        for item in list(candidates):
             state, node, used = item
-            loop = outermost.get(state)
-            if not used & (in_kernels[state] | written | (shared[loop] if loop is not None else OrderedSet())):
+            loop = loop_of.get(state)
+            if not used & (
+                in_kernels[state] | kernel_scalars | (device_in_loop[loop] if loop is not None else OrderedSet())
+            ):
                 continue
-            pending.remove(item)
+            candidates.remove(item)
             arrays = OrderedSet(name for name in used if helpers.is_array(name, sdfg))
             in_kernels[state] |= arrays
             if loop is not None:
-                shared[loop] |= arrays & changed[loop]
-            written |= OrderedSet(
+                device_in_loop[loop] |= arrays & written_in_loop[loop]
+            kernel_scalars |= OrderedSet(
                 name for name in data_of(state.out_edges(node)) if isinstance(sdfg.arrays[name], data.Scalar)
             )
             wrap_in_size1_map(state, node)

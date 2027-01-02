@@ -9,7 +9,8 @@ needs a container on the other side, the pass inserts a copy before it. These ru
   ``continue``, leaves a container on the side where the loop started. A container without a side goes to its home.
 * Conditional: all branches leave a container on the same side. With an ``else``, the first branch that reaches the end
   picks the side. Without an ``else``, the container stays on the side from before the conditional.
-* Optional container: a conditional does not change its side, because it may be None outside the branch.
+* Optional container: its copies must stay in the branch that tests it for None. So a conditional never changes the
+  side that it had before.
 * Return and end of the SDFG: each container that outlives the call goes back to its home.
 
 For example, ``A`` is stored on the host. A loop runs a kernel and a Python callback, and both write ``A``. The pass
@@ -75,8 +76,8 @@ class Placement:
         )
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
-        # An argument is copied at the entry of the SDFG if no loop or branch comes before its first use.
-        # ``GPUPersistentKernel`` needs kernels without copies between them.
+        # An argument is copied at the entry of the SDFG if no loop or branch comes before its first use. The
+        # transformation ``GPUPersistentKernel`` fuses kernels and needs them without copies in between.
         self.seen: OrderedSet[str] = OrderedSet()
         self.at_entry = True
         # The home of a transient that outlives the call is the side of its first use.
@@ -208,7 +209,9 @@ class Placement:
             if name in self.scope_local:
                 continue
             current = where.get(name)
-            first = before and region is self.sdfg and self.at_entry and name in self.initial and name not in self.seen
+            to_entry = (
+                before and region is self.sdfg and self.at_entry and name in self.initial and name not in self.seen
+            )
             self.seen.add(name)
             if current is None and name in self.fixed_storage:  # another branch placed it, so here it is at home
                 current = helpers.is_array_stored_on_GPU(self.sdfg, name)
@@ -216,9 +219,9 @@ class Placement:
             if current is None:
                 self.place_transient(name, on_gpu)
             elif current != on_gpu:
-                moved.setdefault((on_gpu, first), OrderedSet()).add(name)
-        for (to_gpu, first), names in moved.items():
-            self.copies.append(Copy(region, region.start_block if first else block, before, names, to_gpu))
+                moved.setdefault((on_gpu, to_entry), OrderedSet()).add(name)
+        for (to_gpu, to_entry), names in moved.items():
+            self.copies.append(Copy(region, region.start_block if to_entry else block, before, names, to_gpu))
 
     def homes(self, names: Iterable[str]) -> Where:
         return {name: helpers.is_array_stored_on_GPU(self.sdfg, name) for name in names}

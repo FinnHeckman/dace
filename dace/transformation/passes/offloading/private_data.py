@@ -40,20 +40,22 @@ def is_private(kernel: nodes.MapEntry, state: SDFGState, name: str) -> bool:
     accesses = [node for node in state.scope_subgraph(kernel).data_nodes() if node.data == name]
     writes = [(node, edge) for node in accesses for edge in state.in_edges(node) if not edge.data.is_empty()]
     reads = [(node, edge) for node in accesses for edge in state.out_edges(node) if not edge.data.is_empty()]
-    plain = [(node, edge.data.get_dst_subset(edge, state) or whole) for node, edge in writes if edge.data.wcr is None]
-    accumulated = [
+    overwrites = [
+        (node, edge.data.get_dst_subset(edge, state) or whole) for node, edge in writes if edge.data.wcr is None
+    ]
+    accumulations = [
         (node, edge.data.get_dst_subset(edge, state) or whole) for node, edge in writes if edge.data.wcr is not None
     ]
     read = [(node, edge.data.get_src_subset(edge, state) or whole) for node, edge in reads]
     params = OrderedSet(kernel.map.params)
-    if any(params & subset.free_symbols for _, subset in [*plain, *accumulated, *read]):
+    if any(params & subset.free_symbols for _, subset in [*overwrites, *accumulations, *read]):
         return False
     # An accumulation reads the old value, so the write must go to an earlier node. Writes to one node have no order.
-    uses = [(node, subset, True) for node, subset in read] + [(node, subset, False) for node, subset in accumulated]
-    return bool(plain) and all(
+    uses = [(node, subset, True) for node, subset in read] + [(node, subset, False) for node, subset in accumulations]
+    return bool(overwrites) and all(
         any(
             written.covers(subset) and (same_node or before is not node) and nx.has_path(state.nx, before, node)
-            for before, written in plain
+            for before, written in overwrites
         )
         for node, subset, same_node in uses
     )

@@ -30,7 +30,7 @@ def device_scalars_to_arrays(sdfg: SDFG) -> None:
         ConvertScalarsToLengthOneArrays(recursive=False, preserve_abi=True, filter=names).apply_pass(sdfg, {})
 
 
-def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
+def copy_kernel_ranges_to_host(sdfg: SDFG) -> None:
     """Copies the range of each kernel to the host if it is stored on the device. The host needs the range to launch."""
     for state in sdfg.states():
         for node in state.scope_children()[None]:
@@ -46,10 +46,10 @@ def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
                     storage=dtypes.StorageType.Default,
                     find_new_name=True,
                 )
-                staged = state.add_access(name)
+                host_copy = state.add_access(name)
                 state.remove_edge(edge)
-                state.add_edge(edge.src, edge.src_conn, staged, None, deepcopy(edge.data))
-                state.add_edge(staged, None, edge.dst, edge.dst_conn, Memlet.from_array(name, desc))
+                state.add_edge(edge.src, edge.src_conn, host_copy, None, deepcopy(edge.data))
+                state.add_edge(host_copy, None, edge.dst, edge.dst_conn, Memlet.from_array(name, desc))
 
 
 def read_elements_in_kernels(sdfg: SDFG) -> None:

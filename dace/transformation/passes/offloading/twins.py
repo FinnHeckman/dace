@@ -34,13 +34,15 @@ class Twins:
     def of(self, name: str) -> str:
         """The name of the twin of ``name``."""
         if name not in self.names:
-            on_gpu = not helpers.is_array_stored_on_GPU(self.sdfg, name)
+            twin_on_gpu = not helpers.is_array_stored_on_GPU(self.sdfg, name)
             desc = self.sdfg.arrays[name].clone()
-            desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default
+            desc.storage = dtypes.StorageType.GPU_Global if twin_on_gpu else dtypes.StorageType.Default
             desc.transient = True
             if desc.lifetime == dtypes.AllocationLifetime.External:  # the caller only allocates the original
                 desc.lifetime = dtypes.AllocationLifetime.SDFG
-            self.names[name] = self.sdfg.add_datadesc(f"{'gpu' if on_gpu else 'host'}_{name}", desc, find_new_name=True)
+            self.names[name] = self.sdfg.add_datadesc(
+                f"{'gpu' if twin_on_gpu else 'host'}_{name}", desc, find_new_name=True
+            )
         return self.names[name]
 
     def host_names(self, names: Iterable[str]) -> dict[str, str]:
@@ -52,10 +54,10 @@ class Twins:
         a view of the twin."""
         names = OrderedSet(node.data for node in state.data_nodes())
         names |= OrderedSet(edge.data.data for edge in state.edges() if not edge.data.is_empty())
-        away = OrderedSet(
+        on_twin = OrderedSet(
             name for name in names if name in where and helpers.is_array_stored_on_GPU(self.sdfg, name) != where[name]
         )
-        rename = {name: self.of(name) for name in helpers.with_views(state, away)}
+        rename = {name: self.of(name) for name in helpers.with_views(state, on_twin)}
         if rename:
             state.replace_dict(rename)
 
@@ -77,10 +79,11 @@ class Twins:
     def insert_copies(self, copies: list[Copy]) -> None:
         """Inserts a state for each planned copy that the program needs.
 
-        Skips a copy to the home if nothing writes the twin. If nothing writes the container at its home, the twin never
-        gets old, and one copy to it at the entry of the SDFG is enough. It replaces the other copies to the twin if one
-        of them is in a loop or if nothing writes the twin either. An optional container may be None at the entry,
-        so its copies stay where the program uses it. A transient that nothing writes at its home has no data to copy.
+        * A copy to the home is skipped if nothing writes the twin.
+        * A transient that nothing writes at its home holds no data. The copy to its twin is skipped.
+        * If nothing writes a container at its home, its twin never gets old. One copy at the entry of the SDFG then
+          replaces all copies to the twin, if one of them is in a loop or if nothing writes the twin either.
+        * An optional container may be None at the entry. Its copies stay where the program uses it.
         """
         written = OrderedSet(
             node.data for state in self.sdfg.states() for node in state.data_nodes() if node.has_writes(state)
@@ -92,23 +95,23 @@ class Twins:
             for name in copy.names
             if helpers.is_array_stored_on_GPU(self.sdfg, name) != copy.to_gpu
         )
-        fills: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
+        entry_copies: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
         for copy in copies:
             needed: OrderedSet[str] = OrderedSet()
             for name in copy.names:
                 desc = self.sdfg.arrays[name]
-                away = helpers.is_array_stored_on_GPU(self.sdfg, name) != copy.to_gpu
-                if away and name not in written and desc.transient and not desc.lifetime.outlives_sdfg:
+                to_twin = helpers.is_array_stored_on_GPU(self.sdfg, name) != copy.to_gpu
+                if to_twin and name not in written and desc.transient and not desc.lifetime.outlives_sdfg:
                     continue
                 twin_written = self.names.get(name) in written
-                once = name not in written and not desc.optional
-                if away and once and (not twin_written or name in in_loops):
-                    fills[copy.to_gpu].add(name)
-                elif away or twin_written:
+                copy_once = name not in written and not desc.optional
+                if to_twin and copy_once and (not twin_written or name in in_loops):
+                    entry_copies[copy.to_gpu].add(name)
+                elif to_twin or twin_written:
                     needed.add(name)
             if needed:
                 self.insert_copy_state(copy._replace(names=needed))
-        for to_gpu, names in fills.items():
+        for to_gpu, names in entry_copies.items():
             if names:
                 self.insert_copy_state(Copy(self.sdfg, self.sdfg.start_block, True, names, to_gpu))
 
