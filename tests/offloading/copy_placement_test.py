@@ -14,9 +14,7 @@ from shared_graphs import (
     add_kernel,
     copies,
     copy_pairs,
-    fill_then_maybe_a_kernel,
     in_a_loop,
-    later_arm_writes_then_gap_then_host_read,
     map_schedules,
     offloaded,
     sdfg_with_arrays,
@@ -222,38 +220,6 @@ def test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm():
     ((_, arm),) = guard.branches
 
     assert {copy for copy in copies(sdfg) if "gpu_A" in copy} == {("A", "gpu_A", arm), ("gpu_A", "A", arm)}
-
-
-# Reproducer (never remove): after a branch, the pass did not know the side of a container that only the later arm used
-# (03eec51bdb)
-def test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data():
-    sdfg = offloaded(later_arm_writes_then_gap_then_host_read())
-    undeclared = {
-        (state.label, node.data)
-        for state in sdfg.states()
-        for node in state.data_nodes()
-        if node.data not in sdfg.arrays
-    }
-    assert not undeclared, undeclared
-    read = next(state for state in sdfg.states() if state.label == "read_T")
-    (read_T,) = [node for node in read.data_nodes() if node.data in ("T", "host_T")]
-    assert sdfg.arrays[read_T.data].storage != dace.StorageType.GPU_Global
-    assert ("T", read_T.data) in copy_pairs(sdfg), copy_pairs(sdfg)
-
-
-# Reproducer (never remove): the path that skips the branch did not fill the twin that the host reads next (review of
-# #2553)
-def test_the_path_without_a_kernel_fills_what_the_host_reads_next():
-    sdfg = fill_then_maybe_a_kernel.to_sdfg(simplify=True)
-    sdfg.apply_gpu_transformations(simplify=False)
-    (branch,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
-    blocks = list(sdfg.bfs_nodes())
-    after = [block for block in blocks[blocks.index(branch) + 1 :] if isinstance(block, dace.SDFGState)]
-    readers = [state for state in after if "host_T" in {node.data for node in state.source_nodes()}]
-    assert readers, "the host reads T after the branch"
-    # The path that skips the branch runs these states
-    outside = [block for block in blocks[: blocks.index(readers[0])] if isinstance(block, dace.SDFGState)]
-    assert ("T", "host_T") in [pair for state in outside for pair in copy_pairs(state)]
 
 
 @dace.program
@@ -572,8 +538,6 @@ if __name__ == "__main__":
     test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop()
     test_a_map_over_a_read_only_container_survives_being_nested()
     test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm()
-    test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
-    test_the_path_without_a_kernel_fills_what_the_host_reads_next()
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     test_a_host_only_branch_gets_no_blocks_from_offloading()

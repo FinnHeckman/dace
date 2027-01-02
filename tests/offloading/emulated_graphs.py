@@ -5,14 +5,13 @@ import numpy as np
 from shared_graphs import (
     N,
     add_branch,
+    add_host_copy,
     add_kernel,
     copy_that_adds_to_an_array,
     count_then_fill,
     dots_added_up_by_a_host_map,
-    fill_then_maybe_a_kernel,
     host_accumulator_beside_a_kernel_in_a_loop,
     kernel_range_read_from_an_array,
-    later_arm_writes_then_gap_then_host_read,
     nested_body_reading_a_device_scalar,
     register_array_two_kernels_share,
     two_host_tasklets_beside_a_kernel_then_an_interstate_read,
@@ -560,6 +559,46 @@ def loop_ending_in_branches(A: dace.float64[N], B: dace.float64[N], c: dace.int6
             A[3] = 4.0
 
 
+#: For a smaller ``N``, ``later_arm_writes_then_gap_then_host_read`` takes the host arm and leaves ``T`` unwritten.
+SMALL = 4
+
+
+def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
+    """``if N < SMALL: X[0] = 1``, else a kernel computes ``T = 2 * A``. An empty state follows. The host then computes
+    ``out = T[0]``."""
+    sdfg = dace.SDFG("later_arm_writes_then_gap_then_host_read")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("X", [1], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("T", [N], dace.float64)
+    start = sdfg.add_state("start", is_start_block=True)
+
+    guard, host_arm = add_branch(sdfg, start, f"N < {SMALL}")
+    add_host_copy(host_arm.add_state("touch_x", is_start_block=True), "1.0", "X[0]")
+    device_arm = ControlFlowRegion("device_arm", sdfg=sdfg)
+    guard.add_branch(None, device_arm)
+    add_kernel(
+        device_arm.add_state("write_T", is_start_block=True), "double", "0:N", {"a": "A[i]"}, "t = 2 * a", {"t": "T[i]"}
+    )
+
+    gap = sdfg.add_state("gap")
+    sdfg.add_edge(guard, gap, InterstateEdge())
+    add_host_copy(sdfg.add_state_after(gap, "read_T"), "T[0]", "out[0]")
+    sdfg.validate()
+    return sdfg
+
+
+@dace.program
+def fill_then_maybe_a_kernel(A: dace.float64[256], B: dace.float64[256], c: dace.int64):
+    T = dace.define_local([256], dace.float64)
+    T[:] = A
+    if c > 1:
+        for i in dace.map[0:256]:
+            T[i] = T[i] + 1.0
+        T[0] = 5.0
+    B[0] = T[0]
+
+
 def branch_on_a_device_value(early_return: bool) -> dace.SDFG:
     """A kernel computes ``A = t = 2 * A``. If ``t[0] > c``, the program returns, or a kernel computes ``A = t + 1``.
     Otherwise a kernel computes ``A = t - 1``. Interstate edges hold the conditions."""
@@ -640,6 +679,8 @@ PROGRAMS = {
     "fill_then_maybe_a_kernel": lambda: fill_then_maybe_a_kernel.to_sdfg(simplify=True),
     "count_then_fill": lambda: count_then_fill.to_sdfg(simplify=True),
     "loop_ending_in_branches": lambda: loop_ending_in_branches.to_sdfg(simplify=True),
+    # Reproducer (never remove): after a branch, the pass did not know the side of a container that only the later arm
+    # used (03eec51bdb)
     "later_arm_writes_then_gap_then_host_read": later_arm_writes_then_gap_then_host_read,
     "kernel_with_a_one_iteration_inner_map": kernel_with_a_one_iteration_inner_map,
     "host_accumulator_beside_a_kernel_in_a_loop": host_accumulator_beside_a_kernel_in_a_loop,

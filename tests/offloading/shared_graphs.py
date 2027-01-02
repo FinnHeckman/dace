@@ -15,8 +15,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToGPU
 
 N = dace.symbol("N", positive=True)
-#: For a smaller ``N``, ``later_arm_writes_then_gap_then_host_read`` takes the host arm and leaves ``T`` unwritten.
-SMALL = 4
 
 
 def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
@@ -76,10 +74,6 @@ def map_schedules(sdfg: dace.SDFG) -> dict[str, dace.ScheduleType]:
     return {
         node.map.label: node.map.schedule for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
     }
-
-
-def writes_container(state: dace.SDFGState, name: str) -> bool:
-    return any(node.data == name and node.has_writes(state) for node in state.data_nodes())
 
 
 class Copy(NamedTuple):
@@ -221,42 +215,6 @@ def nested_body_reading_a_device_scalar(in_condition: bool) -> dace.SDFG:
     state.add_edge(call, "B", state.add_write("B"), None, Memlet("B[0:N]"))
     sdfg.validate()
     return sdfg
-
-
-def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
-    """``if N < SMALL: X[0] = 1``, else a kernel computes ``T = 2 * A``. An empty state follows. The host then computes
-    ``out = T[0]``."""
-    sdfg = dace.SDFG("later_arm_writes_then_gap_then_host_read")
-    sdfg.add_array("A", [N], dace.float64)
-    sdfg.add_array("X", [1], dace.float64)
-    sdfg.add_array("out", [1], dace.float64)
-    sdfg.add_transient("T", [N], dace.float64)
-    start = sdfg.add_state("start", is_start_block=True)
-
-    guard, host_arm = add_branch(sdfg, start, f"N < {SMALL}")
-    add_host_copy(host_arm.add_state("touch_x", is_start_block=True), "1.0", "X[0]")
-    device_arm = ControlFlowRegion("device_arm", sdfg=sdfg)
-    guard.add_branch(None, device_arm)
-    add_kernel(
-        device_arm.add_state("write_T", is_start_block=True), "double", "0:N", {"a": "A[i]"}, "t = 2 * a", {"t": "T[i]"}
-    )
-
-    gap = sdfg.add_state("gap")
-    sdfg.add_edge(guard, gap, InterstateEdge())
-    add_host_copy(sdfg.add_state_after(gap, "read_T"), "T[0]", "out[0]")
-    sdfg.validate()
-    return sdfg
-
-
-@dace.program
-def fill_then_maybe_a_kernel(A: dace.float64[256], B: dace.float64[256], c: dace.int64):
-    T = dace.define_local([256], dace.float64)
-    T[:] = A
-    if c > 1:
-        for i in dace.map[0:256]:
-            T[i] = T[i] + 1.0
-        T[0] = 5.0
-    B[0] = T[0]
 
 
 @dace.program

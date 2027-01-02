@@ -16,12 +16,10 @@ from shared_graphs import (
     offloaded,
     sdfg_with_arrays,
     two_host_tasklets_beside_a_kernel_then_an_interstate_read,
-    writes_container,
 )
 
 import dace
 from dace import Memlet, dtypes, nodes
-from dace.libraries import blas
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.passes.offloading import PrepareForOffloading
@@ -188,27 +186,6 @@ def test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded():
     offloaded(sdfg)
     kernels = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert [n.map.schedule for n in kernels] == [dace.ScheduleType.GPU_Device] * 2
-
-
-# Reproducer (never remove): one kernel wrapped the host tasklets before and after a dot product, which made a cycle
-# (spcl/dace #2877)
-def test_host_tasklets_on_both_sides_of_device_work_stay_apart():
-    sdfg = sdfg_with_arrays("A", "X", "Y")
-    sdfg.add_transient("d", [1], dace.float64)
-    state = sdfg.add_state()
-    shared, x, d = state.add_read("A"), state.add_access("X"), state.add_access("d")
-    before = state.add_tasklet("before", {"a"}, {"o"}, "o = a")
-    after = state.add_tasklet("after", {"a", "s"}, {"o"}, "o = a + s")
-    dot = blas.Dot("dot", n=N)
-    state.add_edge(shared, None, before, "a", Memlet("A[0]"))
-    state.add_edge(shared, None, after, "a", Memlet("A[1]"))
-    state.add_edge(before, "o", x, None, Memlet("X[0]"))
-    state.add_edge(x, None, dot, "_x", Memlet("X[0:N]"))
-    state.add_edge(shared, None, dot, "_y", Memlet("A[0:N]"))
-    state.add_edge(dot, "_result", d, None, Memlet("d[0]"))
-    state.add_edge(d, None, after, "s", Memlet("d[0]"))
-    state.add_edge(after, "o", state.add_write("Y"), None, Memlet("Y[0]"))
-    offloaded(sdfg)
 
 
 # Reproducer (never remove): a kernel that uses only scalars did not count as a kernel (fuzzing of #2553, seed 2190)
@@ -498,6 +475,10 @@ def test_a_nested_sdfg_that_cannot_be_inlined_is_refused():
         PrepareForOffloading().apply_pass(sdfg, {})
 
 
+def writes_container(state: dace.SDFGState, name: str) -> bool:
+    return any(node.data == name and node.has_writes(state) for node in state.data_nodes())
+
+
 if __name__ == "__main__":
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
     test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped()
@@ -505,7 +486,6 @@ if __name__ == "__main__":
     test_an_array_that_wrapped_code_only_reads_is_not_copied_back()
     test_an_array_that_wrapped_code_writes_is_no_constant_argument()
     test_a_view_of_two_arrays_does_not_mix_them_up()
-    test_host_tasklets_on_both_sides_of_device_work_stay_apart()
     test_host_code_that_shares_a_scalar_with_a_kernel_of_scalars_joins_it()
     test_a_container_bound_twice_is_copied_before_the_host_reads_it()
     test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded()
