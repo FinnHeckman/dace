@@ -240,8 +240,7 @@ def test_a_table_that_may_hold_other_values_is_left_alone(region_of, change):
 # Reproducer (never remove): one literal written to an array of symbolic size crashed the folding (#2553)
 def test_an_array_of_symbolic_size_is_no_constant_table():
     sdfg = dace.SDFG("symbolic_size")
-    sdfg.add_symbol("N", dace.int32)
-    sdfg.add_transient("table", ["N"], dace.float64)
+    sdfg.add_transient("table", [dace.symbol("N", dace.int32, positive=True)], dace.float64)
     fill(sdfg.add_state(), ["3.0"])
     assert FoldConstantTables().apply_pass(sdfg, {}) is None
 
@@ -252,12 +251,9 @@ def test_a_table_viewed_outside_a_map_is_not_folded():
     sdfg.add_array("A", [2], dace.float64)
     sdfg.add_transient("T", [2], dace.float64)
     sdfg.add_view("V", [2], dace.float64)
-    fill = sdfg.add_state(is_start_block=True)
-    table = fill.add_access("T")
-    for index, value in enumerate((0.5, 1.5)):
-        store = fill.add_tasklet(f"store_{index}", {}, {"o"}, f"o = {value}")
-        fill.add_edge(store, "o", table, None, dace.Memlet(f"T[{index}]"))
-    use = sdfg.add_state_after(fill)
+    first = sdfg.add_state(is_start_block=True)
+    fill(first, ["0.5", "1.5"], "T")
+    use = sdfg.add_state_after(first)
     view = use.add_access("V")
     use.add_edge(use.add_read("T"), None, view, "views", dace.Memlet("T[0:2]"))
     use.add_mapped_tasklet(

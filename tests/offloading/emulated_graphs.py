@@ -1,15 +1,28 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Graphs that ``device_emulation_test.py`` runs with emulated device memory."""
+"""The programs that ``device_emulation_test.py`` runs with emulated device memory and on a GPU."""
 
-from shared_graphs import add_branch, add_kernel
+import numpy as np
+from shared_graphs import (
+    N,
+    add_branch,
+    add_kernel,
+    copy_that_adds_to_an_array,
+    count_then_fill,
+    dots_added_up_by_a_host_map,
+    fill_then_maybe_a_kernel,
+    host_accumulator_beside_a_kernel_in_a_loop,
+    kernel_range_read_from_an_array,
+    later_arm_writes_then_gap_then_host_read,
+    nested_body_reading_a_device_scalar,
+    register_array_two_kernels_share,
+    two_host_tasklets_beside_a_kernel_then_an_interstate_read,
+)
 
 import dace
 from dace import InterstateEdge, Memlet, SDFGState, nodes
 from dace.libraries.blas.nodes.dot import Dot
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
-
-N = dace.symbol("N", positive=True)
 
 
 def add_dot(state: SDFGState, vector: nodes.AccessNode, result: str) -> nodes.AccessNode:
@@ -324,3 +337,451 @@ def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
     )
     sdfg.validate()
     return sdfg
+
+
+@dace.program
+def host_read_on_an_edge(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    for i in dace.map[0:N]:
+        A[i] = A[i] + 1.0
+    x = A[0]
+    if x > c:
+        for i in dace.map[0:N]:
+            B[i] = A[i] * x
+
+
+@dace.program
+def host_write_then_kernel_arm(A: dace.float64[N], B: dace.float64[N], C: dace.float64[N], c: dace.int64):
+    if c > 0:
+        A[0] = 5.0
+        for i in dace.map[0:N]:
+            B[i] = A[i] + 1.0
+    for i in dace.map[0:N]:
+        C[i] = A[i] * 2.0
+
+
+@dace.program
+def host_write_between_kernels_in_a_loop(A: dace.float64[N], B: dace.float64[N], H: dace.float64[N], c: dace.int64):
+    """``H`` stays on the host, and so does the write of ``A[0]``. The next iteration needs it on the device."""
+    for k in range(4):
+        for i in dace.map[0:N]:
+            B[i] = A[i] + 1.0
+        if k < c:
+            A[0] = B[1] + H[k]
+
+
+@dace.program
+def break_after_host_read(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    for k in range(5):
+        if A[0] > 3.0:
+            B[0] = k
+        for i in dace.map[0:N]:
+            A[i] = A[i] + 1.0
+        if k > c:
+            break
+    B[1] = A[1]
+
+
+@dace.program
+def continue_before_a_host_read(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    for k in range(5):
+        if A[0] > 3.0:
+            B[0] = k
+        for i in dace.map[0:N]:
+            A[i] = A[i] + 1.0
+        if k < c:
+            continue
+        for i in dace.map[0:N]:
+            B[i] = A[i] * 2.0
+
+
+@dace.program
+def transient_left_on_the_host_by_an_arm(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    T = dace.define_local([N], dace.float64)
+    if c > 1:
+        for i in dace.map[0:N]:
+            T[i] = A[i]
+        T[0] = 5.0
+    elif c < 2:
+        for i in dace.map[0:N]:
+            T[i] = A[i] * 3.0
+    for i in dace.map[0:N]:
+        B[i] = T[i]
+
+
+@dace.program
+def return_after_a_kernel(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    for i in dace.map[0:N]:
+        A[i] = A[i] + 1.0
+    if c > 0:
+        if c > 2:
+            for i in dace.map[0:N]:
+                A[i] = A[i] * 3.0
+        return
+    for i in dace.map[0:N]:
+        B[i] = A[i] * 2.0
+
+
+@dace.program
+def copy_into_a_host_recurrence(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    """The first arm writes ``u`` in a kernel. The second arm copies into ``u`` and updates it in a host loop."""
+    t = A * 2.0
+    u = np.empty_like(t)
+    if c > 0:
+        u[:] = t + 1.0
+    else:
+        u[:] = t
+        for i in range(1, N):
+            u[i] = u[i] + u[i - 1]
+    B[:] = u
+
+
+@dace.program
+def overwritten_in_one_arm(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    if c > 0:
+        for i in dace.map[0:N]:
+            A[i] = 2.0 * i
+    else:
+        for i in dace.map[0:N]:
+            B[i] = 3.0 * i
+
+
+@dace.program
+def overwritten_in_a_loop_that_may_not_run(A: dace.float64[N], c: dace.int64):
+    for k in range(c):
+        for i in dace.map[0:N]:
+            A[i] = 2.0 * k
+
+
+@dace.program
+def small_maps_writing_parts_of_one_array(A: dace.float64[8, N], B: dace.float64[8, N]):
+    for i in dace.map[0:4]:
+        for j in dace.map[0:N]:
+            B[i, j] = A[i, j]
+    for i in dace.map[4:8]:
+        for j in dace.map[0:N]:
+            B[i, j] = 2.0 * A[i, j]
+
+
+@dace.program
+def map_reusing_the_name_of_a_loop_variable(A: dace.float64[N], B: dace.float64[N]):
+    for i in range(4):
+        s = A[i]
+        for i in dace.map[0:N]:
+            B[i] += s
+
+
+def kernel_overwriting_the_element_it_reads_through_a_view() -> dace.SDFG:
+    """``s = V[0]``, where ``V`` is a view of ``A``. A kernel then computes ``A[i] = s + 1``."""
+    sdfg = dace.SDFG("kernel_overwriting_the_element_it_reads_through_a_view")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_view("V", [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    view, scalar = state.add_access("V"), state.add_access("s")
+    state.add_edge(state.add_read("A"), None, view, "views", Memlet("A[0:N]"))
+    state.add_nedge(view, scalar, Memlet("V[0]"))
+    add_kernel(state, "fill", "0:N", {"x": "s[0]"}, "o = x + 1", {"o": "A[i]"}, input_nodes={"s": scalar})
+    sdfg.validate()
+    return sdfg
+
+
+def loop_with_a_continue() -> dace.SDFG:
+    """``continue_before_a_host_read``. Full simplification would replace its ``continue`` with a condition."""
+    sdfg = continue_before_a_host_read.to_sdfg(simplify=False)
+    sdfg.simplify(skip={"ContinueToCondition"})
+    return sdfg
+
+
+def reduce_onto_the_old_values() -> dace.SDFG:
+    """``B[i] += sum(T[i, :])``. A reduction without an identity starts from the old value of its output."""
+    sdfg = dace.SDFG("reduce_onto_the_old_values")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_transient("T", [N, N], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_mapped_tasklet(
+        "fill", {"i": "0:N", "j": "0:N"}, {"a": Memlet("A[i]")}, "o = a", {"o": Memlet("T[i, j]")}, external_edges=True
+    )
+    state = sdfg.add_state_after(fill, "reduce")
+    reduce = state.add_reduce("lambda x, y: x + y", [1], None)
+    state.add_edge(state.add_read("T"), None, reduce, None, Memlet("T[0:N, 0:N]"))
+    state.add_edge(reduce, None, state.add_write("B"), None, Memlet("B[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+def nested_body_writing_a_part() -> dace.SDFG:
+    """A nested SDFG that takes all of ``B`` and writes three elements."""
+    body = dace.SDFG("body")
+    body.add_array("B", [N], dace.float64)
+    add_kernel(body.add_state("fill"), "fill", "0:3", {}, "o = i", {"o": "B[i]"})
+    sdfg = dace.SDFG("nested_body_writing_a_part")
+    sdfg.add_array("B", [N], dace.float64)
+    state = sdfg.add_state("call")
+    call = state.add_nested_sdfg(body, {}, {"B"}, symbol_mapping={"N": "N"})
+    state.add_edge(call, "B", state.add_write("B"), None, Memlet("B[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+@dace.program
+def optional_input(A: dace.float64[N] | None, B: dace.float64[N], c: dace.int64):
+    for k in range(2):
+        if A is not None:
+            for i in dace.map[0:N]:
+                B[i] = B[i] + A[i]
+        else:
+            for i in dace.map[0:N]:
+                B[i] = B[i] * 2.0
+
+
+@dace.program
+def loop_then_host_read(A: dace.float64[N], B: dace.float64[N]):
+    for k in range(3):
+        for i in dace.map[0:N]:
+            A[i] = A[i] + 1.0
+    s = A[0]
+    if s > 2.0:
+        B[0] = s
+
+
+@dace.program
+def loop_ending_in_branches(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    for k in range(4):
+        for i in dace.map[0:N]:
+            B[i] = A[i] + 1.0
+        if c > 2:
+            A[0] = A[0] + 1.0
+        elif c > 1:
+            A[1] = 2.0
+        elif c > 0:
+            A[2] = 3.0
+        else:
+            A[3] = 4.0
+
+
+def branch_on_a_device_value(early_return: bool) -> dace.SDFG:
+    """A kernel computes ``A = t = 2 * A``. If ``t[0] > c``, the program returns, or a kernel computes ``A = t + 1``.
+    Otherwise a kernel computes ``A = t - 1``. Interstate edges hold the conditions."""
+    sdfg = dace.SDFG(f"branch_on_a_device_value_{early_return}")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_transient("t", [N], dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    writes = {"out_a": "A[i]", "out_t": "t[i]"}
+    add_kernel(fill, "double", "0:N", {"inp": "A[i]"}, "out_a = inp * 2.0\nout_t = inp * 2.0", writes)
+    if early_return:
+        big = sdfg.add_return("early")
+    else:
+        big = sdfg.add_state("big")
+        add_kernel(big, "big", "0:N", {"inp": "t[i]"}, "out = inp + 1.0", {"out": "A[i]"})
+    small = sdfg.add_state("small")
+    add_kernel(small, "small", "0:N", {"inp": "t[i]"}, "out = inp - 1.0", {"out": "A[i]"})
+    sdfg.add_edge(fill, big, InterstateEdge(condition="t[0] > c"))
+    sdfg.add_edge(fill, small, InterstateEdge(condition="not (t[0] > c)"))
+    sdfg.validate()
+    return sdfg
+
+
+PROGRAMS = {
+    "branch_on_a_device_value": lambda: branch_on_a_device_value(early_return=False),
+    "return_on_a_device_value": lambda: branch_on_a_device_value(early_return=True),
+    # Without simplification, the write of ``A[0]`` stays outside the kernel
+    "host_write_then_kernel_arm": lambda: host_write_then_kernel_arm.to_sdfg(simplify=False),
+    "host_read_on_an_edge": lambda: host_read_on_an_edge.to_sdfg(simplify=True),
+    "host_write_between_kernels_in_a_loop": lambda: host_write_between_kernels_in_a_loop.to_sdfg(simplify=True),
+    "break_after_host_read": lambda: break_after_host_read.to_sdfg(simplify=True),
+    "continue_before_a_host_read": loop_with_a_continue,
+    # Without simplification, the write of ``T[0]`` stays outside the kernel
+    "transient_left_on_the_host_by_an_arm": lambda: transient_left_on_the_host_by_an_arm.to_sdfg(simplify=False),
+    "return_after_a_kernel": lambda: return_after_a_kernel.to_sdfg(simplify=True),
+    "copy_into_a_host_recurrence": lambda: copy_into_a_host_recurrence.to_sdfg(simplify=True),
+    "loop_then_host_read": lambda: loop_then_host_read.to_sdfg(simplify=True),
+    # Reproducers (never remove): the pass skipped the copy of an array to the device, although kernels did not
+    # overwrite all of it (#2553)
+    "overwritten_in_one_arm": lambda: overwritten_in_one_arm.to_sdfg(simplify=True),
+    "overwritten_in_a_loop_that_may_not_run": lambda: overwritten_in_a_loop_that_may_not_run.to_sdfg(simplify=True),
+    "reduce_onto_the_old_values": reduce_onto_the_old_values,
+    "nested_body_writing_a_part": nested_body_writing_a_part,
+    # Reproducers (never remove): the kernels around host tasklets formed a cycle (#2877) or had a direct edge to a
+    # library node or nested SDFG
+    "host_code_on_both_sides_of_a_dot": host_code_on_both_sides_of_a_dot,
+    "two_host_regions_crossed_by_two_dots": two_host_regions_crossed_by_two_dots,
+    "dot_over_a_value_the_host_reads_first": dot_over_a_value_the_host_reads_first,
+    "nested_kernel_reading_a_host_value": nested_kernel_reading_a_host_value,
+    # Reproducers (never remove): a map on the host needed copies inside it, which the pass could not insert (#2553)
+    "host_work_between_the_kernels_of_a_host_map": host_work_between_the_kernels_of_a_host_map,
+    "kernel_in_a_host_map_summing_into_a_scalar": kernel_in_a_host_map_summing_into_a_scalar,
+    "block_bound_read_on_an_edge": lambda: block_bound_read_on_the_host(in_condition=False),
+    "block_bound_read_in_a_condition": lambda: block_bound_read_on_the_host(in_condition=True),
+    "host_map_over_two_parameters": host_map_over_two_parameters,
+    "copy_that_adds_to_an_array": copy_that_adds_to_an_array,
+    "dots_added_up_by_a_host_map": dots_added_up_by_a_host_map,
+    "kernel_range_read_from_an_array": lambda: kernel_range_read_from_an_array(written_by_a_kernel=False),
+    "nested_edge_reading_a_device_scalar": lambda: nested_body_reading_a_device_scalar(in_condition=False),
+    "nested_condition_reading_a_device_scalar": lambda: nested_body_reading_a_device_scalar(in_condition=True),
+    "kernel_range_a_kernel_writes_first": lambda: kernel_range_read_from_an_array(written_by_a_kernel=True),
+    # Reproducer (never remove): the condition of a loop always read the value from before the loop (#2553)
+    "loop_until_a_sum_is_small": loop_until_a_sum_is_small,
+    # Reproducer (never remove): the read of ``A[0]`` moved into the kernel that overwrites it (#2553)
+    "kernel_overwriting_the_element_it_divides_by": kernel_overwriting_the_element_it_divides_by,
+    # Reproducers (never remove): the read of one element moved into a kernel that overwrites it through another name or
+    # that redefines its index (review of #2553)
+    "kernel_overwriting_the_element_it_reads_through_a_view": kernel_overwriting_the_element_it_reads_through_a_view,
+    "map_reusing_the_name_of_a_loop_variable": lambda: map_reusing_the_name_of_a_loop_variable.to_sdfg(simplify=True),
+    # Reproducer (never remove): a small map could not become a loop if another map wrote through the same node (review
+    # of #2553)
+    "small_maps_writing_parts_of_one_array": lambda: small_maps_writing_parts_of_one_array.to_sdfg(simplify=True),
+    # Reproducers (never remove): after a loop or an arm, the pass did not know the side of a transient that was first
+    # used there (#2553)
+    "transient_filled_by_copies_in_a_loop": transient_filled_by_copies_in_a_loop,
+    "transient_of_an_arm_that_returns": transient_of_an_arm_that_returns,
+    # Reproducer (never remove): the path that skips the branch did not fill the twin on the host (review of #2553)
+    "fill_then_maybe_a_kernel": lambda: fill_then_maybe_a_kernel.to_sdfg(simplify=True),
+    "count_then_fill": lambda: count_then_fill.to_sdfg(simplify=True),
+    "loop_ending_in_branches": lambda: loop_ending_in_branches.to_sdfg(simplify=True),
+    "later_arm_writes_then_gap_then_host_read": later_arm_writes_then_gap_then_host_read,
+    "kernel_with_a_one_iteration_inner_map": kernel_with_a_one_iteration_inner_map,
+    "host_accumulator_beside_a_kernel_in_a_loop": host_accumulator_beside_a_kernel_in_a_loop,
+    "register_array_two_kernels_share": register_array_two_kernels_share,
+    "two_host_tasklets_then_an_interstate_read": two_host_tasklets_beside_a_kernel_then_an_interstate_read,
+}
+
+
+def host_state_then_kernel_in_a_loop() -> dace.SDFG:
+    """``for i in range(4): A = in + 1; out = 2 * A`` with arrays of one element. The host writes ``A``, and a kernel
+    writes ``out``."""
+    sdfg = dace.SDFG("host_state_then_kernel_in_a_loop")
+    for name in ("in", "A", "out"):
+        sdfg.add_array(name, [1], dace.float64)
+    loop = LoopRegion("steps", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    host = loop.add_state("host", is_start_block=True)
+    add = host.add_tasklet("add", {"x"}, {"y"}, "y = x + 1")
+    host.add_edge(host.add_read("in"), None, add, "x", Memlet("in[0]"))
+    host.add_edge(add, "y", host.add_write("A"), None, Memlet("A[0]"))
+    ends = {"a": Memlet("A[j]")}, "y = a * 2", {"y": Memlet("out[j]")}
+    loop.add_state_after(host, "kernel").add_mapped_tasklet("double", {"j": "0:1"}, *ends, external_edges=True)
+    sdfg.validate()
+    return sdfg
+
+
+@dace.program
+def control_flow_in_a_kernel(inp: dace.float64[5], out: dace.float64[5]):
+    for idx in dace.map[0:5]:
+        tmp = dace.define_local([1], dace.float64)
+        for phase in range(2):
+            if phase == 0:
+                tmp[0] = inp[idx] + 1.0
+            else:
+                out[idx] = tmp[0] * 2.0
+
+
+TS = dace.symbol("TS", positive=True)
+
+
+@dace.program
+def kernels_and_a_host_recurrence_in_loops(
+    A: dace.float64[100, 100],
+    B: dace.float64[100, 100],
+    C: dace.float64[100, 100],
+    D: dace.float64[100, 100],
+    E: dace.float64[100],
+):
+    for t1 in range(TS):
+        for i, j in dace.map[0:100, 0:100]:
+            C[i, j] = A[i, j] + B[i, j]
+    for t2 in range(2):
+        for j in range(100):
+            for i in dace.map[0:100]:
+                E[i] = E[i] + C[i, j]
+        for i in range(1, 100):
+            E[i] = (E[i - 1] + E[i]) / 100.0
+    for t3 in range(2):
+        for i, j in dace.map[0:100, 0:100]:
+            D[i, j] = E[i] * 2.0 + C[i, j]
+
+
+@dace.program
+def host_tasklets_between_library_calls(A: dace.float64[4, 4], B: dace.float64[4, 4], out: dace.float64[4, 4]):
+    B = A @ A
+    B[0, 0] += A[0, 0]
+    A[1, 0] += 5
+    B = B @ A
+    s = 5
+    B[0, 3] += s
+    out[1, 1] += s
+
+
+@dace.program
+def fill_from_a_scalar(alpha: dace.float64, A: dace.float64[16], out: dace.float64[16]):
+    A[0] = alpha
+    A[2] = alpha
+    for i in dace.map[0:16]:
+        out[i] = A[i] * 2.0 + 1.0
+
+
+@dace.program
+def fill_from_a_length_one_array(alpha: dace.float64[1], A: dace.float64[16], out: dace.float64[16]):
+    alpha[0] = 3.0
+    for i in dace.map[0:16]:
+        out[i] = A[i] * 2.0 + alpha[0]
+
+
+def reduction_into_a_scalar() -> dace.SDFG:
+    """``out[0] = sum(inp)``. The reduction writes a transient scalar, and a copy moves it to ``out``."""
+    sdfg = dace.SDFG("reduction_into_a_scalar")
+    sdfg.add_array("inp", [16], dace.float64)
+    sdfg.add_scalar("red_scalar", dace.float64, transient=True)
+    sdfg.add_array("out", [1], dace.float64)
+    state = sdfg.add_state()
+    total = state.add_access("red_scalar")
+    reduce = state.add_reduce("lambda a, b: a + b", axes=(0,), identity=0)
+    state.add_nedge(state.add_read("inp"), reduce, Memlet("inp[0:16]"))
+    state.add_nedge(reduce, total, Memlet("red_scalar[0]"))
+    state.add_nedge(total, state.add_write("out"), Memlet("red_scalar[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+@dace.program
+def single_element_copy(A: dace.float64[16], B: dace.float64[16]):
+    b = B[0]
+    for i in dace.map[0:16]:
+        A[i] = b * A[i]
+
+
+SQUARE = np.arange(10000, dtype=np.float64).reshape(100, 100)
+#: Programs that ``device_emulation_test.py`` runs on a GPU: the builder and the arguments.
+GPU_PROGRAMS = {
+    "host_state_then_kernel_in_a_loop": (
+        host_state_then_kernel_in_a_loop,
+        {"in": np.array([4321.1234]), "A": np.zeros(1), "out": np.zeros(1)},
+    ),
+    "control_flow_in_a_kernel": (control_flow_in_a_kernel.to_sdfg, {"inp": np.arange(5.0), "out": np.zeros(5)}),
+    "kernels_and_a_host_recurrence_in_loops": (
+        kernels_and_a_host_recurrence_in_loops.to_sdfg,
+        {
+            "A": SQUARE / 1000.0,
+            "B": (SQUARE % 97) / 97.0,
+            "C": np.zeros((100, 100)),
+            "D": np.zeros((100, 100)),
+            "E": np.arange(100.0, 200.0),
+            "TS": np.int32(3),
+        },
+    ),
+    "host_tasklets_between_library_calls": (
+        host_tasklets_between_library_calls.to_sdfg,
+        {"A": np.arange(16.0).reshape(4, 4) / 10.0, "B": np.zeros((4, 4)), "out": np.zeros((4, 4))},
+    ),
+    "fill_from_a_scalar": (
+        fill_from_a_scalar.to_sdfg,
+        {"alpha": np.float64(3.5), "A": np.zeros(16), "out": np.zeros(16)},
+    ),
+    "fill_from_a_length_one_array": (
+        fill_from_a_length_one_array.to_sdfg,
+        {"alpha": np.ones(1), "A": np.zeros(16), "out": np.zeros(16)},
+    ),
+    "reduction_into_a_scalar": (reduction_into_a_scalar, {"inp": np.arange(16.0) + 1.0, "out": np.zeros(1)}),
+    "single_element_copy": (single_element_copy.to_sdfg, {"B": np.arange(16.0) + 5.0, "A": np.arange(16.0)}),
+}

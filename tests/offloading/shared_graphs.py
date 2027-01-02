@@ -19,16 +19,18 @@ N = dace.symbol("N", positive=True)
 SMALL = 4
 
 
-def map_guids(sdfg: dace.SDFG, label: str) -> list[str]:
-    """The GUIDs of the maps with this label in ``sdfg`` and its nested SDFGs."""
-    maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
-    return [entry.guid for entry in maps if entry.map.label == label]
-
-
 def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
     """Offloads ``sdfg`` in place and returns it."""
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
+    return sdfg
+
+
+def sdfg_with_arrays(*arrays: str) -> dace.SDFG:
+    """An SDFG with ``float64`` arrays of length ``N``."""
+    sdfg = dace.SDFG("program")
+    for name in arrays:
+        sdfg.add_array(name, [N], dace.float64)
     return sdfg
 
 
@@ -46,6 +48,14 @@ def add_kernel(
     return state.add_mapped_tasklet(name, {"i": iterations}, inputs, code, outputs, external_edges=True, **options)
 
 
+def add_host_copy(state: dace.SDFGState, read: str, write: str) -> None:
+    """Adds a tasklet outside every map that computes ``write = read``. ``read`` can be a literal."""
+    tasklet = state.add_tasklet("host", {"x"} if "[" in read else {}, {"y"}, "y = x" if "[" in read else f"y = {read}")
+    if "[" in read:
+        state.add_edge(state.add_read(read.split("[")[0]), None, tasklet, "x", Memlet(read))
+    state.add_edge(tasklet, "y", state.add_write(write.split("[")[0]), None, Memlet(write))
+
+
 def add_branch(sdfg: dace.SDFG, after: ControlFlowBlock, condition: str) -> tuple[ConditionalBlock, ControlFlowRegion]:
     """Adds ``if condition:`` with an empty arm after the block ``after``. Returns the conditional and its arm."""
     branch, arm = ConditionalBlock("branch"), ControlFlowRegion("arm", sdfg=sdfg)
@@ -55,20 +65,21 @@ def add_branch(sdfg: dace.SDFG, after: ControlFlowBlock, condition: str) -> tupl
     return branch, arm
 
 
+def map_guids(sdfg: dace.SDFG, label: str) -> list[str]:
+    """The GUIDs of the maps with this label in ``sdfg`` and its nested SDFGs."""
+    maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    return [entry.guid for entry in maps if entry.map.label == label]
+
+
+def map_schedules(sdfg: dace.SDFG) -> dict[str, dace.ScheduleType]:
+    """The schedule of each map in ``sdfg`` and its nested SDFGs, by label."""
+    return {
+        node.map.label: node.map.schedule for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
+    }
+
+
 def writes_container(state: dace.SDFGState, name: str) -> bool:
     return any(node.data == name and node.has_writes(state) for node in state.data_nodes())
-
-
-@contextlib.contextmanager
-def cuda_backend() -> Iterator[None]:
-    """Selects the CUDA backend on every machine. Without it, some library nodes use a CPU library, which cannot read
-    device memory. ``get_gpu_backend`` caches its result, so the function clears the cache before and after."""
-    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
-        common.get_gpu_backend.cache_clear()
-        try:
-            yield
-        finally:
-            common.get_gpu_backend.cache_clear()
 
 
 class Copy(NamedTuple):
@@ -90,20 +101,33 @@ def copies(region: ControlFlowRegion) -> list[Copy]:
     ]
 
 
+def copy_pairs(region: ControlFlowRegion) -> list[tuple[str, str]]:
+    """The copies in ``region`` as ``(source, target)``."""
+    return [copy[:2] for copy in copies(region)]
+
+
 def in_a_loop(region: ControlFlowRegion) -> bool:
     while not isinstance(region, (LoopRegion, dace.SDFG)):
         region = region.parent_graph
     return isinstance(region, LoopRegion)
 
 
-@dace.program
-def loop_then_host_read(A: dace.float64[N], B: dace.float64[N]):
-    for k in range(3):
-        for i in dace.map[0:N]:
-            A[i] = A[i] + 1.0
-    s = A[0]
-    if s > 2.0:
-        B[0] = s
+@contextlib.contextmanager
+def cuda_backend() -> Iterator[None]:
+    """Selects the CUDA backend, so that code generation needs no GPU. ``get_gpu_backend`` caches its result."""
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        common.get_gpu_backend.cache_clear()
+        try:
+            yield
+        finally:
+            common.get_gpu_backend.cache_clear()
+
+
+def kernel_signatures(sdfg: dace.SDFG) -> list[str]:
+    """Generates CUDA code for ``sdfg`` and returns the first line of each kernel."""
+    with cuda_backend():
+        code = "\n".join(source.clean_code for source in sdfg.generate_code())
+    return [line for line in code.splitlines() if "__global__" in line]
 
 
 def copy_that_adds_to_an_array() -> dace.SDFG:
@@ -199,21 +223,6 @@ def nested_body_reading_a_device_scalar(in_condition: bool) -> dace.SDFG:
     return sdfg
 
 
-@dace.program
-def loop_ending_in_branches(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
-    for k in range(4):
-        for i in dace.map[0:N]:
-            B[i] = A[i] + 1.0
-        if c > 2:
-            A[0] = A[0] + 1.0
-        elif c > 1:
-            A[1] = 2.0
-        elif c > 0:
-            A[2] = 3.0
-        else:
-            A[3] = 4.0
-
-
 def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
     """``if N < SMALL: X[0] = 1``, else a kernel computes ``T = 2 * A``. An empty state follows. The host then computes
     ``out = T[0]``."""
@@ -225,9 +234,7 @@ def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
     start = sdfg.add_state("start", is_start_block=True)
 
     guard, host_arm = add_branch(sdfg, start, f"N < {SMALL}")
-    touch = host_arm.add_state("touch_x", is_start_block=True)
-    one = touch.add_tasklet("one", {}, {"o"}, "o = 1.0")
-    touch.add_edge(one, "o", touch.add_write("X"), None, Memlet("X[0]"))
+    add_host_copy(host_arm.add_state("touch_x", is_start_block=True), "1.0", "X[0]")
     device_arm = ControlFlowRegion("device_arm", sdfg=sdfg)
     guard.add_branch(None, device_arm)
     add_kernel(
@@ -236,10 +243,7 @@ def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
 
     gap = sdfg.add_state("gap")
     sdfg.add_edge(guard, gap, InterstateEdge())
-    read = sdfg.add_state_after(gap, "read_T")
-    first = read.add_tasklet("first", {"t"}, {"o"}, "o = t")
-    read.add_edge(read.add_read("T"), None, first, "t", Memlet("T[0]"))
-    read.add_edge(first, "o", read.add_write("out"), None, Memlet("out[0]"))
+    add_host_copy(sdfg.add_state_after(gap, "read_T"), "T[0]", "out[0]")
     sdfg.validate()
     return sdfg
 

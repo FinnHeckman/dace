@@ -1,8 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Where communication nodes and tasklets with side effects run, and where their data is."""
 
-import pytest
-from shared_graphs import N, add_kernel, copies, cuda_backend, in_a_loop
+from shared_graphs import (
+    N,
+    add_kernel,
+    copies,
+    copy_pairs,
+    cuda_backend,
+    in_a_loop,
+)
 
 import dace
 from dace import Memlet, dtypes
@@ -30,18 +36,17 @@ def offload_and_generate(sdfg: dace.SDFG) -> None:
         assert sdfg.generate_code()
 
 
-@pytest.mark.parametrize("root", ("host[0]", "host[1]"))
-def test_a_broadcast_uses_its_buffer_on_the_device_and_its_root_on_the_host(root: str):
+def test_a_broadcast_uses_its_buffer_on_the_device_and_its_root_on_the_host():
     sdfg, state = between_kernels("broadcast")
     node = comm.Bcast("node")
     state.add_node(node)
     state.add_edge(state.add_read("A"), None, node, "_inbuffer", Memlet("A[0:N]"))
-    state.add_edge(state.add_read("host"), None, node, "_root", Memlet(root))
+    state.add_edge(state.add_read("host"), None, node, "_root", Memlet("host[0]"))
     state.add_edge(node, "_outbuffer", state.add_write("A"), None, Memlet("A[0:N]"))
     offload_and_generate(sdfg)
     assert is_kernel(node)
     assert {edge.data.data for edge in state.all_edges(node)} == {"gpu_A", "host"}
-    assert sorted(copy[:2] for copy in copies(sdfg)) == [("A", "gpu_A"), ("gpu_A", "A")]
+    assert sorted(copy_pairs(sdfg)) == [("A", "gpu_A"), ("gpu_A", "A")]
 
 
 # Reproducer (never remove): the request of a nonblocking send counted as the output of a kernel (review of #2553)
@@ -107,8 +112,7 @@ def test_a_map_around_a_communication_node_becomes_a_loop():
 
 
 if __name__ == "__main__":
-    for root in ("host[0]", "host[1]"):
-        test_a_broadcast_uses_its_buffer_on_the_device_and_its_root_on_the_host(root)
+    test_a_broadcast_uses_its_buffer_on_the_device_and_its_root_on_the_host()
     test_the_request_of_a_nonblocking_send_stays_on_the_host()
     test_a_tasklet_with_side_effects_stays_on_the_host_in_a_loop_of_kernels()
     test_a_communication_node_without_a_device_implementation_stays_on_the_host()

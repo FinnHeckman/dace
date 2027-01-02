@@ -5,15 +5,19 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import add_kernel, copies, cuda_backend, in_a_loop
+from shared_graphs import (
+    N,
+    add_kernel,
+    copies,
+    cuda_backend,
+    in_a_loop,
+)
 
 import dace
 from dace import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.offloading.offloading_helpers import is_kernel
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
-
-N = dace.symbol("N", positive=True)
 
 
 @dace.program
