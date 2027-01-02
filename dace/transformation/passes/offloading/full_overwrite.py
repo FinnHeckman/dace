@@ -19,7 +19,8 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
     """
     full_subset = subsets.Range.from_array(node.desc(state.sdfg))
     for edge in state.in_edges(node):
-        if edge.data.is_empty() or not edge.data.get_dst_subset(edge, state).covers(full_subset):
+        written = edge.data.get_dst_subset(edge, state)
+        if written is None or not written.covers(full_subset):
             continue
         writes = list(state.memlet_tree(edge))
         if sum(not isinstance(write.src, nodes.ExitNode) for write in writes) != 1:
