@@ -19,29 +19,38 @@ To utilize GPUs, DaCe provides two basic elements:
     * Map schedules for running GPU kernels: :class:`~dace.dtypes.ScheduleType.GPU_Device` for a GPU kernel (grid) map,
       and :class:`~dace.dtypes.ScheduleType.GPU_ThreadBlock` for a map of threads in a single thread-block.
 
-**Offloading a program**: Call :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations` to turn an SDFG into a GPU
-program. The method runs two passes. Then it simplifies and validates the SDFG.
+**Offloading a program**: :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations` turns an SDFG into a GPU program:
 
-    1. :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading` makes the kernels.
-       Top-level maps and library nodes become kernels. Maps inside a kernel run sequentially, except thread-block maps.
-       A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel in its state. In
-       a loop, it is enough to share an array that the loop writes with any kernel of the outermost loop. A tasklet that
-       uses a scalar written by a kernel also becomes a kernel.
-    2. :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` places the data. It follows the whole
-       control flow. It inserts a copy where the program needs an array on the other side. An array that nothing writes is
-       copied once, at the start.
+.. code-block:: python
 
-Some code always stays on the host: callbacks, tasklets outside every map with ``side_effects=True``, and communication
-nodes without an NCCL implementation. The other communication nodes use buffers on the device. With the MPI
-implementation, they need a GPU-aware MPI library.
+    sdfg = program.to_sdfg()
+    sdfg.apply_gpu_transformations()
 
-**Arguments**: You choose the storage of each argument. An argument in host memory gets a copy on the device if a kernel
-uses it. The copy of ``A`` is called ``gpu_A``, with a number at the end if the program already uses that name. Kernels
-use an argument in ``GPU_Global`` storage directly. You can call a nested program with a slice or a reshaped array.
+The method runs the passes :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading`
+and :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU`. Then it simplifies the SDFG.
 
-**Work on the host**: Two options keep work on the host. ``host_maps`` takes the GUIDs of maps. ``host_data`` takes the
-names of data, and all code that uses this data stays on the host too. Data that the program only copies can still get a
-copy on the device. The maps inside a map of ``host_maps`` become kernels, unless you name them too.
+What runs on the GPU:
+
+    * Each map and library node outside every other map becomes a kernel. The maps inside a kernel run sequentially,
+      except thread-block maps.
+    * A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel of its state or
+      of the loop around it. The data then stays on the device.
+    * A map with fewer than 128 iterations around a larger map becomes a loop on the host. The inner map becomes the
+      kernel. A GPU schedule on one of the two maps turns this rule off.
+    * Callbacks, tasklets with ``side_effects=True`` and communication nodes without an NCCL implementation stay on the
+      host. A map around them becomes a loop on the host.
+
+Where the data is:
+
+    * You choose the storage of each argument. Kernels use an argument in ``GPU_Global`` storage directly.
+    * An argument in host memory gets a copy on the device if a kernel uses it. The copy of ``A`` is called ``gpu_A``.
+    * The pass follows loops and branches. It copies an array only where the program needs it on the other side. It
+      copies an array that nothing writes once, at the start.
+    * Communication nodes with an NCCL implementation use buffers on the device. With MPI, they need a GPU-aware MPI
+      library.
+
+**Work on the host**: ``host_data`` takes names of data. All code that uses this data stays on the host. ``host_maps``
+takes the GUIDs of maps. Such a map stays on the host, and the maps inside it become kernels unless you name them too.
 
 .. code-block:: python
 
@@ -61,14 +70,7 @@ copy on the device. The maps inside a map of ``host_maps`` become kernels, unles
     maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     sdfg.apply_gpu_transformations(host_maps=[entry.guid for entry in maps if len(entry.map.params) == 1])
 
-**Launching maps**: These maps become loops on the host, so that the maps inside them can become kernels:
-
-    * a map of ``host_maps`` around a map that you do not name;
-    * a map with fewer than 128 iterations around a map with 128 or more, or with a symbolic number. The outer map stays
-      a kernel if you give one of the two a GPU schedule;
-    * a map around a callback, or around a library call that only the host can issue.
-
-``small_map_size`` sets the limit of 128 iterations. Run the pipeline yourself to change it. Zero turns the rule off:
+To change the limit of 128 iterations, run the passes yourself. Zero turns the rule off:
 
 .. code-block:: python
 
@@ -80,7 +82,7 @@ copy on the device. The maps inside a map of ``host_maps`` become kernels, unles
 
 **Errors**: Offloading raises ``ValueError`` for wrong options. It raises ``NotImplementedError`` for programs that it
 does not support, such as consume scopes, unstructured control flow, and references or host structures in kernels. The
-message names the node or the container.
+message names the node or the data.
 
 **Older options**: ``sequential_innermaps=False`` is gone. Give the inner map the ``GPU_ThreadBlock`` schedule instead.
 ``states``, ``register_transients``, ``validate_all`` and ``permissive`` are gone without a replacement.
