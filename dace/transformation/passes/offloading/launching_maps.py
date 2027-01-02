@@ -7,11 +7,12 @@ import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, symbolic
 from dace.libraries.comm.nodes.node import CommNode
 from dace.libraries.standard import nodes as stdnodes
-from dace.sdfg import SDFG, nodes
+from dace.sdfg import SDFG, SDFGState, nodes
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 
-#: Library node expansions that work inside a kernel. Host code must launch all others.
+#: Library node expansions that work inside a kernel, mostly those of ``Reduce``. Host code must launch all others. A
+#: missing name is safe but slow: the map around the node becomes a loop.
 IN_KERNEL_IMPLEMENTATIONS = frozenset({"auto", "pure", "pure-seq", "CUDA (block)", "CUDA (block allreduce)"})
 
 
@@ -29,14 +30,14 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
     host_maps = OrderedSet(host_maps)
     callbacks = helpers.callback_symbol_names(sdfg)
     while (found := launching_map(sdfg, host_maps, callbacks, small_map_size)) is not None:
-        if len(found.map.params) > 1:
-            named = found.guid in host_maps
-            found, *inner = MapExpansion.apply_to(sdfg, map_entry=found)
+        state, entry = found
+        if len(entry.map.params) > 1:
+            named = entry.guid in host_maps
+            entry, *inner = MapExpansion.apply_to(sdfg, map_entry=entry)
             if named:
-                host_maps.update(entry.guid for entry in inner)
-        state = next(state for state in sdfg.states() if found in state.nodes())
-        helpers.separate_output_nodes(state, state.exit_node(found))
-        MapToForLoop.apply_to(sdfg, map_entry=found)
+                host_maps.update(new.guid for new in inner)
+        helpers.separate_output_nodes(state, state.exit_node(entry))
+        MapToForLoop.apply_to(sdfg, map_entry=entry)
         inline_nested_sdfgs(sdfg)
         loops += 1
     return loops
@@ -44,8 +45,8 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
 
 def launching_map(
     sdfg: SDFG, host_maps: OrderedSet[str], callbacks: OrderedSet[str], small_map_size: int
-) -> nodes.MapEntry | None:
-    """Finds an outermost launching map."""
+) -> tuple[SDFGState, nodes.MapEntry] | None:
+    """Finds an outermost launching map and its state."""
     for state in sdfg.states():
         for entry in state.scope_children()[None]:
             if not isinstance(entry, nodes.MapEntry):
@@ -55,21 +56,21 @@ def launching_map(
                 helpers.is_callback_tasklet(node, callbacks) or is_launched_by_host(node)
                 for node, _ in body.all_nodes_recursive()
             ):
-                return entry
+                return state, entry
             maps = [
                 (inner, inner_state.sdfg)
                 for inner, inner_state in body.all_nodes_recursive()
                 if isinstance(inner, nodes.MapEntry) and inner.guid not in host_maps
             ]
             if maps and entry.guid in host_maps:
-                return entry
+                return state, entry
             if (
                 entry.schedule not in dtypes.GPU_SCHEDULES
                 and all(inner.schedule not in dtypes.GPU_SCHEDULES for inner, _ in maps)
                 and is_small(entry, sdfg, small_map_size)
                 and any(not is_small(inner, inner_sdfg, small_map_size) for inner, inner_sdfg in maps)
             ):
-                return entry
+                return state, entry
     return None
 
 

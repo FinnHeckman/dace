@@ -53,7 +53,7 @@ class Twins:
         """Makes ``state`` access the twin of each container that is away from its home. A view of the container becomes
         a view of the twin."""
         names = OrderedSet(node.data for node in state.data_nodes())
-        names |= OrderedSet(edge.data.data for edge in state.edges() if not edge.data.is_empty())
+        names |= helpers.data_of(state.edges())
         on_twin = OrderedSet(
             name for name in names if name in where and helpers.is_array_stored_on_GPU(self.sdfg, name) != where[name]
         )

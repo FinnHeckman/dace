@@ -10,7 +10,7 @@ from dace import data, dtypes, properties
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutil
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading.locations import Locations
+from dace.transformation.passes.offloading.locations import Locations, used_on_device
 from dace.transformation.passes.offloading.placement import Placement
 from dace.transformation.passes.offloading.prepare_for_offloading import PrepareForOffloading
 from dace.transformation.passes.offloading.single_element import copy_kernel_ranges_to_host
@@ -44,7 +44,7 @@ class OffloadToGPU(ppl.Pass):
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
         wants = Locations(sdfg).of_states()
-        on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
+        on_device = used_on_device(wants)
         refuse_unsupported_data(sdfg, on_device)
         refuse_none_tests_beside_reads(sdfg)
         Placement(sdfg, wants).apply()

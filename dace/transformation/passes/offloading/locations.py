@@ -22,6 +22,11 @@ class Wants(NamedTuple):
         return {**dict.fromkeys(self.gpu, True), **dict.fromkeys(self.cpu, False)}
 
 
+def used_on_device(wants: dict[SDFGState, Wants]) -> OrderedSet[str]:
+    """The containers that any state needs on the device."""
+    return OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
+
+
 class Locations:
     """Finds the containers that each state of one SDFG needs on each side."""
 
@@ -35,7 +40,7 @@ class Locations:
                 side = wants.gpu if helpers.is_kernel(node) else wants.cpu
                 side.update(self.used_by(state, node))
                 wants.cpu.update(
-                    name for name in helpers.host_operands(state, node) if helpers.is_array(name, self.sdfg)
+                    name for name in helpers.host_operands(state, node) if helpers.is_array(self.sdfg, name)
                 )
             elif not isinstance(node, nodes.AccessNode):
                 raise NotImplementedError(f"cannot offload the {type(node).__name__} {node} in state {state}")
@@ -48,9 +53,8 @@ class Locations:
 
     def used_by(self, state: SDFGState, node: nodes.MapEntry | nodes.CodeNode) -> OrderedSet[str]:
         """The arrays that a tasklet, a library node or the scope of a map accesses, without its host operands."""
-        end = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
         used = get_data_used_by_access_nodes(self.sdfg, state, node, downstream=False)
-        used |= get_data_used_by_access_nodes(self.sdfg, state, end, downstream=True)
+        used |= get_data_used_by_access_nodes(self.sdfg, state, helpers.last_node(state, node), downstream=True)
         if isinstance(node, nodes.MapEntry):
             for inner in state.scope_subgraph(node, include_entry=False, include_exit=False).data_nodes():
                 used |= get_data_used_by_access_nodes(self.sdfg, state, inner, downstream=True)
@@ -71,7 +75,7 @@ class Locations:
             for name in names - in_kernels:
                 wants[state].gpu.remove(name)
                 wants[state].cpu.add(name)
-        gpu = OrderedSet(name for state in wants.values() for name in state.gpu)
+        gpu = used_on_device(wants)
         cpu = OrderedSet(name for state in wants.values() for name in state.cpu)
         cpu |= helpers.control_flow_reads(self.sdfg)
         copies = [
@@ -97,7 +101,7 @@ class Locations:
             if isinstance(kernel, nodes.MapEntry)
             for edge in sdutil.dynamic_map_inputs(state, kernel)
         )
-        names = OrderedSet(edge.data.data for edge in ranges if helpers.is_array(edge.data.data, self.sdfg))
+        names = OrderedSet(edge.data.data for edge in ranges if helpers.is_array(self.sdfg, edge.data.data))
         others = OrderedSet(
             node.data for node in state.data_nodes() if any(edge not in ranges for edge in state.all_edges(node))
         )
@@ -105,14 +109,10 @@ class Locations:
 
     def copied_pairs(self, state: SDFGState) -> list[OrderedSet[str]]:
         """The two arrays of each copy outside every map. A view counts as its container."""
-        top_level = state.scope_children()[None]
         pairs = []
-        for edge in state.edges():
-            ends = (edge.src, edge.dst)
-            if edge.data.is_empty() or not all(isinstance(n, nodes.AccessNode) and n in top_level for n in ends):
-                continue
-            names = OrderedSet((sdutil.get_last_view_node(state, node) or node).data for node in ends)
-            if len(names) == 2 and all(helpers.is_array(name, self.sdfg) for name in names):
+        for edge in helpers.copies_outside_maps(state):
+            names = OrderedSet((sdutil.get_last_view_node(state, node) or node).data for node in (edge.src, edge.dst))
+            if len(names) == 2 and all(helpers.is_array(self.sdfg, name) for name in names):
                 pairs.append(names)
         return pairs
 
@@ -129,7 +129,7 @@ def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node
         visited.add(current)
         children = list(state.successors(current) if downstream else state.predecessors(current))
         if isinstance(current, nodes.AccessNode):
-            if helpers.is_array(current.data, sdfg):
+            if helpers.is_array(sdfg, current.data):
                 arrays.add(current.data)
             children.insert(0, sdutil.get_last_view_node(state, current))  # the node itself if it is no view
         stack.extend(child for child in reversed(children) if isinstance(child, nodes.AccessNode))

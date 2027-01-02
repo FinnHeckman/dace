@@ -44,7 +44,7 @@ from dace.sdfg.state import (
     ReturnBlock,
 )
 from dace.transformation.passes.offloading.full_overwrite import overwrites_all_elements
-from dace.transformation.passes.offloading.locations import Wants
+from dace.transformation.passes.offloading.locations import Wants, used_on_device
 from dace.transformation.passes.offloading.twins import Copy, Twins, place_views_and_streams
 
 #: The side of each container: True for the device, False for the host.
@@ -59,13 +59,13 @@ class Placement:
         self.wants = wants
         self.twins = Twins(sdfg)
         self.initial: Where = self.homes(
-            name for name, desc in sdfg.arrays.items() if not desc.transient and helpers.is_array(name, sdfg)
+            name for name, desc in sdfg.arrays.items() if not desc.transient and helpers.is_array(sdfg, name)
         )
         # The pass never moves these containers:
         # * A transient that only one kernel uses. Code generation picks its storage.
         # * Shared memory and registers that no state needs on the device.
-        on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
-        self.scope_local = OrderedSet(
+        on_device = used_on_device(wants)
+        self.never_moved = OrderedSet(
             name
             for name, users in helpers.kernels_touching(sdfg).items()
             if sdfg.arrays[name].transient and len(users) == 1 and users[0] is not None
@@ -74,28 +74,31 @@ class Placement:
             for name, desc in sdfg.arrays.items()
             if desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register) and name not in on_device
         )
-        self.fixed_storage = OrderedSet(self.scope_local)
+        self.fixed_storage = OrderedSet(self.never_moved)
         self.copies: list[Copy] = []
         # An argument is copied at the entry of the SDFG if no loop or branch comes before its first use. The
         # transformation ``GPUPersistentKernel`` fuses kernels and needs them without copies in between.
         self.seen: OrderedSet[str] = OrderedSet()
         self.at_entry = True
-        # The home of a transient that outlives the call is the side of its first use.
-        first: Where = {}
-        self.first_uses(sdfg, first)
-        for name, on_gpu in first.items():
-            desc = sdfg.arrays[name]
-            if desc.transient and desc.lifetime.outlives_sdfg and name not in self.scope_local:
-                self.place_transient(name, on_gpu)
-                self.initial[name] = on_gpu
 
     def apply(self) -> None:
         """Renames the accesses and inserts the copies."""
+        self.place_data_that_outlives_the_call()
         where, last = self.walk(self.sdfg, dict(self.initial), {})
         if where is not None:
             self.move(where, self.initial, self.sdfg, last, before=False)
         self.twins.insert_copies(self.copies)
         place_views_and_streams(self.sdfg)
+
+    def place_data_that_outlives_the_call(self) -> None:
+        """Stores each transient that outlives the call on the side of its first use."""
+        first: Where = {}
+        self.first_uses(self.sdfg, first)
+        for name, on_gpu in first.items():
+            desc = self.sdfg.arrays[name]
+            if desc.transient and desc.lifetime.outlives_sdfg and name not in self.never_moved:
+                self.place_transient(name, on_gpu)
+                self.initial[name] = on_gpu
 
     def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
         """Visits the blocks of ``region`` and plans their copies.
@@ -206,7 +209,7 @@ class Placement:
         without a side needs no copy. This use decides its home."""
         moved: dict[tuple[bool, bool], OrderedSet[str]] = {}
         for name, on_gpu in targets.items():
-            if name in self.scope_local:
+            if name in self.never_moved:
                 continue
             current = where.get(name)
             to_entry = (
@@ -239,4 +242,4 @@ class Placement:
     def edge_reads(self, region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[str]:
         """The arrays that the interstate edges into ``block`` read."""
         reads = helpers.interstate_reads(self.sdfg, region.in_edges(block))
-        return OrderedSet(name for name in reads if helpers.is_array(name, self.sdfg))
+        return OrderedSet(name for name in reads if helpers.is_array(self.sdfg, name))

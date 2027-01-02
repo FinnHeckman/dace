@@ -7,7 +7,6 @@ from ordered_set import OrderedSet
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import LoopRegion
 from dace.transformation.helpers import isolate_nested_sdfg, nest_state_subgraph, reconnect_edge_through_map
@@ -20,11 +19,8 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
     """Turns each copy with a WCR outside every map into a tasklet or a map. A transfer between host and device cannot
     accumulate."""
     for state in sdfg.states():
-        top_level = state.scope_children()[None]
-        for edge in state.edges():
-            if edge.data.wcr is None or not all(
-                isinstance(node, nodes.AccessNode) and node in top_level for node in (edge.src, edge.dst)
-            ):
+        for edge in helpers.copies_outside_maps(state):
+            if edge.data.wcr is None:
                 continue
             if edge.data.num_elements() != 1:
                 memlet_to_map(edge, state, sdfg)
@@ -50,8 +46,8 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
 
 
 def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: OrderedSet[str]) -> OrderedSet[nodes.Node]:
-    """The nodes outside every map that must stay on the host: code that only the host can run, the maps of ``host_maps``,
-    and all code that uses ``host_data``."""
+    """The nodes outside every map that must stay on the host: code that only the host can run, the maps of
+    ``host_maps``, and all code that uses ``host_data``."""
     locations = Locations(sdfg)
     callbacks = helpers.callback_symbol_names(sdfg)
     kept: OrderedSet[nodes.Node] = OrderedSet()
@@ -60,8 +56,8 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
         for node in state.scope_children()[None]:
             if isinstance(node, nodes.AccessNode):
                 continue
-            end = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
-            used = locations.used_by(state, node) | data_of([*state.in_edges(node), *state.out_edges(end)])
+            edges = [*state.in_edges(node), *state.out_edges(helpers.last_node(state, node))]
+            used = locations.used_by(state, node) | helpers.data_of(edges)
             if used & names or helpers.must_run_on_host(node, callbacks) or node.guid in host_maps:
                 kept.add(node)
     return kept
@@ -69,13 +65,14 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
 
 def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
     """Splits states until no node of ``host_nodes`` shares a state with a kernel. Copies then fit between them."""
+    # Splitting, nesting and inlining move code nodes and never copy them, so ``host_nodes`` stays valid.
     pending = list(sdfg.states())
     while pending:
         state = pending.pop()
         kept = next((node for node in state.scope_children()[None] if node in host_nodes), None)
         if kept is None or not helpers.kernels_of(state):
             continue
-        helpers.separate_output_nodes(state, state.exit_node(kept) if isinstance(kept, nodes.MapEntry) else kept)
+        helpers.separate_output_nodes(state, helpers.last_node(state, kept))
         # The helper splits a state around a nested SDFG, so a map is nested first.
         isolated = (
             nest_state_subgraph(sdfg, state, state.scope_subgraph(kept)) if isinstance(kept, nodes.MapEntry) else kept
@@ -125,7 +122,7 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
         if not names & needed_on_host
     ]
     candidates = [
-        (state, node, locations.used_by(state, node) | data_of(state.all_edges(node)))
+        (state, node, locations.used_by(state, node) | helpers.data_of(state.all_edges(node)))
         for state in in_kernels
         if any(helpers.kernels_of(other) for other in (loop_of[state].states() if state in loop_of else [state]))
         for node in state.scope_children()[None]
@@ -148,20 +145,16 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
             ):
                 continue
             candidates.remove(item)
-            arrays = OrderedSet(name for name in used if helpers.is_array(name, sdfg))
+            arrays = OrderedSet(name for name in used if helpers.is_array(sdfg, name))
             in_kernels[state] |= arrays
             if loop is not None:
                 device_in_loop[loop] |= arrays & written_in_loop[loop]
             kernel_scalars |= OrderedSet(
-                name for name in data_of(state.out_edges(node)) if isinstance(sdfg.arrays[name], data.Scalar)
+                name for name in helpers.data_of(state.out_edges(node)) if isinstance(sdfg.arrays[name], data.Scalar)
             )
             wrap_in_size1_map(state, node)
             wrapped = progress = True
     return wrapped
-
-
-def data_of(edges: list[MultiConnectorEdge[Memlet]]) -> OrderedSet[str]:
-    return OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
 
 
 def wrap_in_size1_map(state: SDFGState, node: nodes.CodeNode) -> None:

@@ -11,8 +11,9 @@ from dace.libraries.comm.nodes.node import BUFFER_CONNECTORS, CommNode
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import Edge
+from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.state import AbstractControlFlowRegion
+from dace.transformation.helpers import redirect_edge
 from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kernel
 
 
@@ -54,10 +55,32 @@ def host_operands(state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
 
 
 def is_kernel(node: nodes.Node | None) -> bool:
-    """Checks for a library node, a map entry or a map exit with a GPU schedule."""
+    """Checks for a library node, a map entry or a map exit with a GPU schedule. Inside a kernel, this includes
+    thread-block maps. ``kernels_of`` lists only the kernels."""
     return (
         isinstance(node, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES
     )
+
+
+def last_node(state: SDFGState, node: nodes.Node) -> nodes.Node:
+    """The node whose outgoing edges leave ``node``: the exit of a map, else ``node`` itself."""
+    return state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
+
+
+def copies_outside_maps(state: SDFGState) -> list[MultiConnectorEdge[Memlet]]:
+    """The edges between two access nodes outside every map that copy data."""
+    top_level = state.scope_children()[None]
+    return [
+        edge
+        for edge in state.edges()
+        if not edge.data.is_empty()
+        and all(isinstance(node, nodes.AccessNode) and node in top_level for node in (edge.src, edge.dst))
+    ]
+
+
+def data_of(edges: Iterable[MultiConnectorEdge[Memlet]]) -> OrderedSet[str]:
+    """The data that the memlets of ``edges`` name."""
+    return OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
 
 
 def kernels_of(state: SDFGState) -> list[nodes.MapEntry | nodes.LibraryNode]:
@@ -117,7 +140,7 @@ def is_array_stored_on_GPU(sdfg: SDFG, array_name: str) -> bool:
     return sdfg.arrays[array_name].storage in GPU_RESIDENT_STORAGES
 
 
-def is_array(data_name: str, sdfg: SDFG) -> bool:
+def is_array(sdfg: SDFG, data_name: str) -> bool:
     """Checks for an array with storage of its own. Scalars, streams, views, structures, constants and container
     arrays do not count."""
     desc = sdfg.arrays[data_name]
@@ -134,7 +157,7 @@ def scalars_written_by_kernels(sdfg: SDFG) -> OrderedSet[str]:
     written: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():
         for kernel in kernels_of(state):
-            for edge in state.out_edges(state.exit_node(kernel) if isinstance(kernel, nodes.MapEntry) else kernel):
+            for edge in state.out_edges(last_node(state, kernel)):
                 if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
                     continue
                 if edge.data.data in host_operands(state, kernel):
@@ -151,7 +174,8 @@ def scalars_written_by_kernels(sdfg: SDFG) -> OrderedSet[str]:
 
 
 def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
-    """The kernels that access each container, with their states. None stands for an access outside every kernel."""
+    """The kernel maps around the accesses of each container, with their states. None stands for an access outside every
+    kernel map, also one beside a library node."""
     touching: dict[str, OrderedSet[Scope | None]] = {}
     for state in sdfg.states():
         scopes = state.scope_dict()
@@ -172,8 +196,7 @@ def separate_output_nodes(state: SDFGState, end: nodes.Node) -> None:
             continue
         own = state.add_access(node.data)
         for edge in state.edges_between(end, node):
-            state.remove_edge(edge)
-            state.add_edge(edge.src, edge.src_conn, own, edge.dst_conn, edge.data)
+            redirect_edge(state, edge, new_dst=own)
         state.add_nedge(own, node, Memlet())  # later readers still wait for this write
 
 
